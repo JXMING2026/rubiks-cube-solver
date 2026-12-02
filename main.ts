@@ -374,10 +374,25 @@ function initTables() {
     const f = (idx / N_SLICE) | 0, s = idx % N_SLICE;
     return T.flip[f * 18 + m] * N_SLICE + T.slicePos[s * 18 + m];
   });
-  T.pruneTwistFlip = bfs(N_TWIST * N_FLIP, 0, all, (idx, m) => {
-    const t = (idx / N_FLIP) | 0, f = idx % N_FLIP;
-    return T.twist[t * 18 + m] * N_FLIP + T.flip[f * 18 + m];
-  });
+  T.pruneTwistFlip = (() => { // specialized BFS over (twist, flip), root (0,0)
+    const size = N_TWIST * N_FLIP;
+    const dist = new Uint8Array(size).fill(255);
+    const queue = new Int32Array(size);
+    let head = 0, tail = 0;
+    dist[0] = 0; queue[tail++] = 0;
+    const twT = T.twist, flT = T.flip;
+    while (head < tail) {
+      const idx = queue[head++];
+      const t = (idx / N_FLIP) | 0, f = idx - t * N_FLIP;
+      const d = dist[idx] + 1;
+      const to = t * 18, fo = f * 18;
+      for (let m = 0; m < 18; m++) {
+        const j = twT[to + m] * N_FLIP + flT[fo + m];
+        if (dist[j] === 255) { dist[j] = d; queue[tail++] = j; }
+      }
+    }
+    return dist;
+  })();
   T.pruneCorners = bfs(N_P2 * 24 * 2, 0, MOVES2, (idx, m) => {
     const par = idx % 2, sp = ((idx / 2) | 0) % 24, c = (idx / 48) | 0;
     return (T.urfToDlf[c * 18 + m] * 24 + T.slicePerm[sp * 18 + m]) * 2 + PARITY_MOVE[par][m];
@@ -409,17 +424,21 @@ function solveAttempt(st, budget, best, firstOnly) {
   const flip0 = flipGet(st), twist0 = twistGet(st), fr0 = frToBrGet(st);
   const urf0 = urfToDlfGet(st), ul0 = urToUlGet(st), ub0 = ubToDfGet(st), par0 = cornerParity(st);
   const path = new Int8Array(64);
+  const pTF = T.pruneTwistFlip, pFS = T.pruneFlipSlice, pTS = T.pruneTwistSlice;
   let nodes = 0, stop = false;
 
   function phase2(depth, togo, urToDf, urfToDlf, frToBr, parity, last) {
     if (++nodes > budget) { stop = true; return false; }
-    if (togo === 0) return dist2(urToDf, urfToDlf, frToBr, parity) === 0;
-    if (dist2(urToDf, urfToDlf, frToBr, parity) > togo) return false;
+    const sp = frToBr % 24;
+    if (T.pruneEdges[(urToDf * 24 + sp) * 2 + parity] > togo ||
+        T.pruneCorners[(urfToDlf * 24 + sp) * 2 + parity] > togo) return false;
+    if (togo === 0) return true;
     const next = NEXT2[last];
+    const a18 = urToDf * 18, b18 = urfToDlf * 18, c18 = frToBr * 18;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      if (phase2(depth + 1, togo - 1, T.urToDf[urToDf * 18 + m], T.urfToDlf[urfToDlf * 18 + m], T.frToBr[frToBr * 18 + m], PARITY_MOVE[parity][m], (m / 3) | 0)) return true;
+      if (phase2(depth + 1, togo - 1, T.urToDf[a18 + m], T.urfToDlf[b18 + m], T.frToBr[c18 + m], PARITY_MOVE[parity][m], (m / 3) | 0)) return true;
       if (stop) return false;
     }
     return false;
@@ -446,24 +465,31 @@ function solveAttempt(st, budget, best, firstOnly) {
       if (stop) return;
     }
   }
-  function phase1(depth, togo, flip, twist, frToBr, last) {
-    if (++nodes > budget) { stop = true; return; }
-    const slicePos = (frToBr / 24) | 0;
+  function phase1(depth, togo, flip, twist, frToBr, slicePos, last) {
+    // node for (depth, state) was already counted by the caller
     if (togo === 0) {
-      if (dist1(flip, twist, slicePos) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
+      if (depth === 0 || !IN_MOVES2[path[depth - 1]]) startPhase2(depth);
       return;
     }
-    if (dist1(flip, twist, slicePos) > togo) return;
     const next = NEXT1[last];
+    const f18 = flip * 18, t18 = twist * 18, s18 = frToBr * 18, sp18 = slicePos * 18;
+    const tg = togo - 1;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
+      if (++nodes > budget) { stop = true; return; }
+      const nf = T.flip[f18 + m], nt = T.twist[t18 + m], ns = T.frToBr[s18 + m], nsp = T.slicePos[sp18 + m];
+      if (pTF[nt * N_FLIP + nf] > tg || pFS[nf * N_SLICE + nsp] > tg || pTS[nt * N_SLICE + nsp] > tg) continue;
       path[depth] = m;
-      phase1(depth + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], T.frToBr[frToBr * 18 + m], (m / 3) | 0);
+      phase1(depth + 1, tg, nf, nt, ns, nsp, (m / 3) | 0);
       if (stop) return;
     }
   }
   const lb = dist1(flip0, twist0, (fr0 / 24) | 0);
-  for (let d1 = lb; d1 < best.len && !stop; d1++) phase1(0, d1, flip0, twist0, fr0, 6);
+  for (let d1 = lb; d1 < best.len && !stop; d1++) {
+    if (++nodes > budget) { stop = true; break; }
+    if (pTF[twist0 * N_FLIP + flip0] > d1 || pFS[flip0 * N_SLICE + ((fr0 / 24) | 0)] > d1 || pTS[twist0 * N_SLICE + ((fr0 / 24) | 0)] > d1) continue;
+    phase1(0, d1, flip0, twist0, fr0, (fr0 / 24) | 0, 6);
+  }
   return nodes;
 }
 
@@ -493,46 +519,73 @@ const AXIS_ROTS = (() => {
   return out;
 })();
 
-const BUDGETS = [9000000, 8000000, 8000000, 8000000, 8000000, 8000000];
-const TARGET = 15; // stop spending attempts once a solution this short is held
-
-function solveCube(st) {
-  if (st.cp.every((v, i) => v === i) && st.ep.every((v, i) => v === i) && st.co.every((v) => v === 0) && st.eo.every((v) => v === 0)) return [];
-  const best = { len: 23, moves: null };
+function solveCube(st, budgets, target, seed, pool) {
+  if (st.cp.every((v, i) => v === i) && st.ep.every((v, i) => v === i) && st.co.every((v) => v === 0) && st.eo.every((v) => v === 0)) return { moves: [], used: 0 };
+  const best = seed ? { len: seed.len, moves: seed.moves } : { len: 23, moves: null };
   const attempts = [];
-  attempts.push({ st, budget: BUDGETS[0], map: (s) => s });
-  attempts.push({ st: inverseState(st), budget: BUDGETS[1], map: (s) => s.slice().reverse().map(invertMove) });
+  attempts.push({ st, budget: budgets[0], map: (s) => s });
+  attempts.push({ st: inverseState(st), budget: budgets[1], map: (s) => s.slice().reverse().map(invertMove) });
   AXIS_ROTS.forEach(({ perm, fm }, i) => {
     const invFm = new Int8Array(6);
     for (let f = 0; f < 6; f++) invFm[fm[f]] = f;
     const rotSt = rotateState(st, perm, fm);
     const mapBack = (s) => s.map((m) => invFm[(m / 3) | 0] * 3 + (m % 3));
-    attempts.push({ st: rotSt, budget: BUDGETS[2 + i * 2], map: mapBack });
-    attempts.push({ st: inverseState(rotSt), budget: BUDGETS[3 + i * 2], map: (s) => mapBack(s.slice().reverse().map(invertMove)) });
+    attempts.push({ st: rotSt, budget: budgets[2 + i * 2], map: mapBack });
+    attempts.push({ st: inverseState(rotSt), budget: budgets[3 + i * 2], map: (s) => mapBack(s.slice().reverse().map(invertMove)) });
   });
+  let usedTotal = 0;
   for (const at of attempts) {
-    if (best.len <= TARGET) break;
+    if (best.len <= target) break;
+    let b = at.budget;
+    if (pool) { if (pool.left < 3000000) break; b = Math.min(b, pool.left); }
     const before = best.len;
-    solveAttempt(at.st, at.budget, best, false);
+    const used = solveAttempt(at.st, b, best, false);
+    usedTotal += used;
+    if (pool) pool.left -= used;
     // best.moves is written in the attempt's frame; map it back at once
     if (best.len < before && best.moves) best.moves = at.map(best.moves);
   }
   if (!best.moves) { // fallback: first-solution search with an unbounded node budget
     const b2 = { len: 23, moves: null };
     solveAttempt(st, Infinity, b2, true);
-    return b2.moves ?? [];
+    return { moves: b2.moves ?? [], used: usedTotal };
   }
-  return best.moves;
+  return { moves: best.moves, used: usedTotal };
 }
 
 // ============================================================ entry point
+// Two passes: pass 1 gives every cube a solid search; pass 2 spends a shared
+// node pool deepening the cubes still above 17 moves (seeded with the pass-1
+// incumbent), then any leftover pool sweeps cubes sitting at 17. All budgets
+// are node counts only -- no clock, no randomness -- so runs are reproducible.
+const P1 = [8000000, 6500000, 6500000, 6500000, 6500000, 6500000];
+const P2 = [30000000, 26000000, 26000000, 26000000, 26000000, 26000000];
+const G2 = 610000000;
 const I = '/input';
 const O = '/output';
 initTables();
-for (const id of readdirSync(I).sort()) {
+const ids = readdirSync(I).sort();
+const states = new Map(), results = new Map();
+for (const id of ids) {
   const st = fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
   if (st === null) throw new Error(`${id}/cube.txt names no cube`);
-  const moves = solveCube(st);
+  states.set(id, st);
+  results.set(id, solveCube(st, P1, 15, null, null).moves);
+}
+const pool = { left: G2 };
+for (const id of ids) {
+  const cur = results.get(id);
+  if (cur.length > 17 && pool.left >= 3000000) {
+    results.set(id, solveCube(states.get(id), P2, 16, { len: cur.length, moves: cur }, pool, null).moves);
+  }
+}
+for (const id of ids) {
+  const cur = results.get(id);
+  if (cur.length === 17 && pool.left >= 3000000) {
+    results.set(id, solveCube(states.get(id), P2, 16, { len: cur.length, moves: cur }, pool, null).moves);
+  }
+}
+for (const id of ids) {
   mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), moves.map(MOVE_NAME).join(' ') + '\n');
+  writeFileSync(join(O, id, 'solution.txt'), results.get(id).map(MOVE_NAME).join(' ') + '\n');
 }
